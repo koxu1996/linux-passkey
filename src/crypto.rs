@@ -12,6 +12,20 @@ use opensk::api::crypto::software_crypto::{
 };
 use opensk::api::crypto::EC_FIELD_SIZE;
 use opensk::api::rng::Rng;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// OpenSK's signing trait cannot report a hardware failure. Remember one so
+/// the transport layer can turn the otherwise-successful CTAP response into a
+/// failed ceremony and roll back a just-created resident credential.
+static SIGN_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub fn clear_sign_failure() {
+    SIGN_FAILED.store(false, Ordering::SeqCst);
+}
+
+pub fn take_sign_failure() -> bool {
+    SIGN_FAILED.swap(false, Ordering::SeqCst)
+}
 
 pub struct HwCrypto;
 
@@ -68,9 +82,16 @@ impl EcSecretKey for HwSecretKey {
     }
 
     fn sign(&self, message: &[u8]) -> HwSignature {
-        let raw = crate::backend::get()
-            .sign(&self.key, message)
-            .expect("backend sign failed");
+        // Hardware signing can be denied (wrong finger), time out, or be
+        // cancelled by the CTAPHID host. The OpenSK trait cannot return an
+        // error, so return an invalid signature for this ceremony rather than
+        // panic and remove the virtual authenticator from every browser. No RP
+        // will accept it; the next request gets a fresh biometric operation.
+        let raw = crate::backend::get().sign(&self.key, message).unwrap_or_else(|error| {
+            SIGN_FAILED.store(true, Ordering::SeqCst);
+            tracing::warn!(%error, "hardware-backed signature was not produced");
+            [0; 64]
+        });
         HwSignature { raw }
     }
 

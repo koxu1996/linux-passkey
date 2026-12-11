@@ -34,6 +34,8 @@ pub struct UserCheck {
     pub pinentry_bin: String,
     /// `fprintd-verify` binary when fingerprints are on (`LINUX_PASSKEY_UV=fprintd`).
     pub fprintd_verify: Option<String>,
+    /// Credential signatures themselves enforce Touch ID inside the SEP.
+    pub sep_uv: bool,
 }
 
 /// How an approval ended. Kept apart because OpenSK treats them differently:
@@ -53,6 +55,10 @@ impl UserCheck {
     /// Dialog first; the finger only after a confirm, and only for requests that
     /// act on a credential (see [`request::wants_fingerprint`]).
     pub fn confirm(&self, req: Option<&request::Request>, abort: &Abort) -> Outcome {
+        if self.sep_uv && request::signature_requires_touch(req) {
+            tracing::info!("user verification is enforced by the biometric SEP signature");
+            return Outcome::Approved;
+        }
         let finger = self.fprintd_verify.as_deref().filter(|_| request::wants_fingerprint(req));
         // An extension request the user approved in the dialog already.
         if crate::agent::is_preapproved() {

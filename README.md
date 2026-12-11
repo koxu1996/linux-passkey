@@ -190,7 +190,7 @@ LINUX_PASSKEY_PINENTRY=$(command -v pinentry-qt) ./result/bin/linux-passkey
 | `LINUX_PASSKEY_DATA_DIR` | `~/.local/share/linux-passkey` | credential store |
 | `LINUX_PASSKEY_BACKEND` | `tpm` | hardware behind the keys and the store: `tpm`, or `sep` (Apple Secure Enclave, see below) |
 | `LINUX_PASSKEY_SEP_DEVICE` | `/dev/sep-key` | Secure Enclave key device (`sep` backend) |
-| `LINUX_PASSKEY_UV` | `pinentry` | how requests are approved: `pinentry` (the dialog), or `fprintd` (the dialog, then a fingerprint check) |
+| `LINUX_PASSKEY_UV` | `pinentry` | how requests are approved: `pinentry` (the dialog), `fprintd` (the dialog, then a fingerprint check), or `sep` (SEP backend only; Touch ID enforced by the credential signature) |
 | `LINUX_PASSKEY_FPRINTD_VERIFY` | `fprintd-verify` | fprintd client used for the fingerprint check |
 | `LINUX_PASSKEY_TCTI` | `device:/dev/tpmrm0` | TPM; use `swtpm:…` for a software TPM |
 | `RUST_LOG` | `info` | `linux_passkey::request=debug` logs every request (op, site, user, UV) |
@@ -225,23 +225,38 @@ It stays inert until `/dev/tpmrm0` exists.
 
 ## Apple Silicon (Secure Enclave backend)
 
-`LINUX_PASSKEY_BACKEND=sep` keeps the credential keys in the Mac's Secure
-Enclave instead of a TPM: each passkey gets its own enclave key, created and
-used inside the enclave; only the enclave-wrapped blob (258 bytes) is stored.
-The store key is a kernel trusted key sealed by the enclave, and the store is
-encrypted inside the kernel, so the AES key never enters the daemon.
+`LINUX_PASSKEY_BACKEND=sep LINUX_PASSKEY_UV=sep` keeps credential keys in the
+Mac's Secure Enclave and makes the credential signature itself the user-
+verification gesture. Each passkey gets a P-256 key with a
+`biometryCurrentSet` access-control list. Registration and sign-in therefore
+wait for Touch ID inside the enclave; only the opaque key handle is stored, and
+there is no client PIN. The store key is a kernel trusted key sealed by the
+enclave, and AES-CCM runs through kernel AF_ALG, so the AES key never enters the
+daemon.
 
-Requires the aurora-silicon `apple_sep` driver (Touch ID working, xART writes
-on, `trusted.source=applesep`) plus the `SEP_BIO_KEY_CREATE`/`SEP_BIO_KEY_SIGN`
-ioctls on the driver's key-only node `/dev/sep-key` (Touch ID itself stays on
-root-only `/dev/sep-bio`), currently a patch on top of it:
-[apple-sep-key-ioctls.patch](https://gitlab.com/andrzej1_1/nixos-config/-/blob/master/hosts/nixAir/touchid/apple-sep-key-ioctls.patch).
-Tested on a MacBook Air M2 (J413) with webauthn.io. Only ES256, like the TPM
-backend.
+This requires the aurora-silicon `apple_sep` driver with working Touch ID, xART
+writes, `trusted.source=applesep`, and `/dev/sep-key` UAPI version 3 or newer
+with biometry-current-set key creation, signing and cancellation. Key creation
+against the Linux identity bag currently requires root or `CAP_SYS_ADMIN`, so
+deploy the SEP backend as an appropriately hardened system service with access
+to `/dev/sep-key` and `/dev/uhid`.
 
-With `LINUX_PASSKEY_UV=fprintd` every registration and sign-in is the dialog
-(site and account), then the fingerprint, matched inside the enclave by the
-same Touch ID stack `sudo` uses.
+Changing the enrolled fingerprint set invalidates existing credential keys by
+design. Add another passkey or recovery method to important accounts before
+depending on this authenticator. The keys are device-bound and do not sync
+through iCloud.
+
+The v4 path was hardware-qualified on a 15-inch M4 MacBook Air (J715): a
+discoverable ES256 registration and a usernameless assertion both completed
+with Touch ID, and libfido2 independently verified the self-attestation, UV bit
+and assertion signature. Only ES256 is supported, as with the TPM backend.
+
+> **Experimental SEP upgrade boundary:** this is not an in-place upgrade from
+> the earlier `SEP_BIO_KEY_*` blob ABI. That driver cannot use the new opaque
+> handles, and its AES-GCM store cannot be opened under Aurora's restricted
+> AF_ALG policy. Before switching, add another credential or recovery method to
+> every account, preserve the old data directory for rollback, start v4 with a
+> fresh store, and register new passkeys.
 
 ## Managing passkeys
 
@@ -385,7 +400,7 @@ platform still asks for a token, the dialog names the site from its rpId.
 | `src/backend.rs` | `Backend` trait (credential keys + store cipher), process-global; shared conformance test |
 | `src/crypto.rs` | OpenSK `Ecdsa` over the backend's wrapped key material |
 | `src/tpm.rs` | TPM backend: TPM2 Create/Load/Sign; store key sealed to the TPM |
-| `src/sep.rs` | Secure Enclave backend: enclave key create/sign ioctls; store key is an enclave-sealed kernel trusted key, AES-GCM in the kernel (AF_ALG) |
+| `src/sep.rs` | Secure Enclave backend: enclave key create/sign ioctls; store key is an enclave-sealed kernel trusted key, AES-CCM in the kernel (AF_ALG, compatible with Aurora's restricted allowlist) |
 | `src/store.rs` | AES-256-GCM file store, TPM-sealed key, writer lock |
 | `src/presence.rs` | user presence = pinentry Confirm; the approval thread and killing it (`Pending`, `Abort`) |
 | `src/pinentry.rs` | pinentry (Assuan) client: the Confirm/Deny dialog, always reaped |
@@ -439,9 +454,9 @@ swtpm socket --tpm2 --tpmstate dir=/tmp/swtpm --server type=tcp,port=2321 \
 LINUX_PASSKEY_TEST_TCTI=swtpm:host=localhost,port=2321 cargo test
 ```
 
-On an Apple Silicon Mac with the Secure Enclave key ioctls (see below):
+On an Apple Silicon Mac with the Secure Enclave key ioctls (see above):
 `LINUX_PASSKEY_TEST_SEP=/dev/sep-key cargo test sep_backend_conformance`
-(as a user with access to the device).
+(with the privileges required to create a key in the Linux identity bag).
 
 ## License
 

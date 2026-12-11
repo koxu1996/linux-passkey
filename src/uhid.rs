@@ -11,12 +11,16 @@ use opensk::ctap::status_code::{Ctap2StatusCode, CtapResult};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uhid_virt::{Bus, CreateParams, InputEvent, OutputEvent, StreamError, UHID_EVENT_SIZE};
 
 const REPORT_SIZE: usize = 64;
 const CTAPHID_CANCEL: u8 = 0x91;
+const CTAPHID_KEEPALIVE: u8 = 0xBB;
+const KEEPALIVE_UP_NEEDED: u8 = 0x02;
+
+static OUTPUT: OnceLock<Mutex<File>> = OnceLock::new();
 
 /// FIDO CTAPHID report descriptor: usage page 0xF1D0, 64-byte in/out reports.
 pub const FIDO_HID_REPORT_DESCRIPTOR: &[u8] = &[
@@ -98,6 +102,30 @@ pub fn push_cancel(cid: [u8; 4]) {
     INBOX.ready.notify_all();
 }
 
+fn keepalive_packet(cid: [u8; 4]) -> [u8; REPORT_SIZE] {
+    let mut packet = [0u8; REPORT_SIZE];
+    packet[..4].copy_from_slice(&cid);
+    packet[4] = CTAPHID_KEEPALIVE;
+    packet[5] = 0;
+    packet[6] = 1;
+    packet[7] = KEEPALIVE_UP_NEEDED;
+    packet
+}
+
+/// Tell a CTAPHID host that the enclave is still waiting for user presence.
+pub fn send_keepalive(cid: [u8; 4]) {
+    let Some(output) = OUTPUT.get() else {
+        return;
+    };
+    let packet = keepalive_packet(cid);
+    let event: [u8; UHID_EVENT_SIZE] = InputEvent::Input { data: &packet }.into();
+    if let Ok(mut file) = output.lock() {
+        if let Err(error) = file.write_all(&event) {
+            tracing::warn!(%error, "could not send CTAPHID keepalive");
+        }
+    }
+}
+
 pub struct UhidConnection {
     /// None for CLI commands, which need an Env but no virtual device.
     file: Option<File>,
@@ -122,6 +150,9 @@ impl UhidConnection {
         };
         let event: [u8; UHID_EVENT_SIZE] = InputEvent::Create(params).into();
         file.write_all(&event)?;
+        OUTPUT
+            .set(Mutex::new(file.try_clone()?))
+            .map_err(|_| anyhow::anyhow!("UHID output already initialized"))?;
         let reader = file.try_clone()?;
         std::thread::spawn(move || read_events(reader));
         Ok(UhidConnection { file: Some(file) })
@@ -130,6 +161,18 @@ impl UhidConnection {
     /// A connection with no device behind it (send/recv fail).
     pub fn detached() -> Self {
         UhidConnection { file: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_names_channel_and_user_presence() {
+        let packet = keepalive_packet([1, 2, 3, 4]);
+        assert_eq!(&packet[..8], &[1, 2, 3, 4, CTAPHID_KEEPALIVE, 0, 1, KEEPALIVE_UP_NEEDED]);
+        assert!(packet[8..].iter().all(|byte| *byte == 0));
     }
 }
 
